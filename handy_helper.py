@@ -4,6 +4,7 @@ import math
 import os
 import re
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import sounddevice as sd
@@ -43,6 +44,19 @@ SPEECH_RMS = 600  # mic loudness (int16 RMS) that counts as the child talking
 LEVEL_INTERVAL_SECONDS = 0.1  # how often the screen's mic meter updates
 THINKING_SILENCE_SECONDS = 0.7  # quiet time after the child spoke = "thinking"
 MAX_CAPTION_LENGTH = 24
+STEP_SECONDS = float(os.getenv("HANDY_STEP_SECONDS", "2.5"))  # how long each gesture step is held
+# After the tutor finishes speaking, this much silence from the child makes the
+# app ask the tutor to offer a hint (once per question). 0 turns it off.
+HINT_SILENCE_SECONDS = float(os.getenv("HANDY_HINT_SECONDS", "20"))
+HINT_NOTE = (
+    "SYSTEM NOTE (not from the child; never read it aloud or mention it): the child has been "
+    f"silent for {HINT_SILENCE_SECONDS:g} seconds. If your last message was a math question, gently "
+    "ask in Hebrew whether they would like a hint. Otherwise say nothing."
+)
+# The child's words come from a separate speech-to-text that is less accurate
+# than what Gemini understands; HANDY_SHOW_CHILD_TEXT=0 hides them on the screen.
+SHOW_CHILD_TEXT = os.getenv("HANDY_SHOW_CHILD_TEXT", "1") != "0"
+LOGS_DIR = Path(__file__).parent / "logs"
 # The model sometimes voices its own reasoning in English ("no input, no
 # response needed"). A turn whose transcript reaches this many Latin letters
 # without a single Hebrew letter is muted. HANDY_HEBREW_ONLY=0 turns this off,
@@ -63,6 +77,15 @@ def audio_device(variable):
     return int(value) if value.isdigit() else value
 
 
+def describe_audio_device(variable, kind):
+    """The name and host API of the device the app will use, for the startup log."""
+    try:
+        info = sd.query_devices(audio_device(variable), kind)
+        return f"{info['name']} ({sd.query_hostapis(info['hostapi'])['name']})"
+    except Exception as error:  # a bad device setting is reported when the stream opens
+        return f"unavailable ({error})"
+
+
 def load_prompt(name):
     path = PROMPTS_DIR / f"{name}.txt"
     if not path.is_file():
@@ -77,7 +100,11 @@ class Helper:
     def __init__(self):
         api_key = os.getenv("MY_API_KEY")
         if not api_key:
-            raise RuntimeError("MY_API_KEY is not set.")
+            env_path = Path(__file__).parent / ".env"
+            hint = ""
+            if env_path.with_name(".env.txt").exists():
+                hint = " Found .env.txt instead: rename it to .env (Notepad adds .txt)."
+            raise RuntimeError(f"MY_API_KEY is not set. Put it in {env_path} (copy .env.example).{hint}")
 
         self.client = genai.Client(api_key=api_key)
         self.controller = HandControl()
@@ -93,6 +120,13 @@ class Helper:
         self.output_write_in_progress = False
         self.last_playback_progress = 0.0
         self.resume_microphone_task = None
+        self.session = None
+        self.hint_task = None
+        self.hint_quiet_since = 0.0   # silence is measured from here
+        self.hint_offered = False     # one offer per question; reset when the child speaks
+        self.log_file = None
+        self.child_logged = True
+        self.handy_logged = True
 
         self.screen = Screen()
         self.screen_state = None
@@ -128,7 +162,10 @@ class Helper:
             )
         )
 
+        print(f"Audio: microphone = {describe_audio_device('HANDY_INPUT_DEVICE', 'input')}, "
+              f"speaker = {describe_audio_device('HANDY_OUTPUT_DEVICE', 'output')}")
         print("Connecting to Gemini Live. Start speaking; press Ctrl+C to stop.")
+        self._open_log()
         try:
             await self.screen.start()
             self._set_screen_state("connecting")
@@ -136,9 +173,18 @@ class Helper:
                 model=MODEL,
                 config=config,
             ) as session:
+                self.session = session
                 with self._input_stream(), self._output_stream() as output_stream:
                     self._set_screen_state("listening")
                     await self._run_session(session, output_stream)
+        except Exception as error:
+            if "HTTP 404" in str(error):
+                raise RuntimeError(
+                    f"Gemini Live rejected the connection (HTTP 404): model {MODEL!r} is not available "
+                    "to this API key or library version. Check HANDY_MODEL in .env, and that google-genai "
+                    "is a 2.x version (pip install -r requirements.txt)."
+                ) from None
+            raise
         except asyncio.CancelledError:
             # asyncio.run() turns Ctrl+C into cancellation of this task. Close
             # the physical hand before allowing the program to exit.
@@ -147,9 +193,13 @@ class Helper:
             raise
         finally:
             self._cancel_microphone_resume()
+            self._cancel_hint_timer()
+            self.session = None
             self._set_screen_state("bye")
             await self._shutdown_hand()
             await self.screen.close()
+            self._log_pending_lines()
+            self._close_log()
 
     def _set_screen_state(self, state):
         """Show the child whose turn it is: connecting, listening, thinking, speaking or bye."""
@@ -170,6 +220,7 @@ class Helper:
         # Stop the pending mic-resume task first so it can't drain the queues
         # while we shut down.
         self._cancel_microphone_resume()
+        self._cancel_hint_timer()
 
         # Cancelling the sender is safe; it only waits on the queue or the
         # websocket, never on an audio device.
@@ -236,6 +287,7 @@ class Helper:
         rms = math.sqrt(sum(sample * sample for sample in samples) / len(samples)) if samples else 0
         if rms > SPEECH_RMS:
             self.last_loud_time = now
+            self.hint_quiet_since = now
             if self.screen_state == "thinking":
                 self._set_screen_state("listening")
         elif (self.heard_child and self.screen_state == "listening"
@@ -297,11 +349,13 @@ class Helper:
         if content.interrupted:
             self._discard_queued_audio()
             self._cancel_microphone_resume()
+            self._cancel_hint_timer()
             self.model_is_speaking.clear()
             self._set_screen_state("listening")
             self._start_model_turn()
 
         if content.turn_complete:
+            self._log_pending_lines()
             self.new_handy_line = True
             self._schedule_microphone_resume(ECHO_TAIL_SECONDS)
             self._start_model_turn()
@@ -315,6 +369,7 @@ class Helper:
                     continue
                 audio = part.inline_data.data
                 self.model_is_speaking.set()
+                self._cancel_hint_timer()
                 self.heard_child = False
                 self._set_screen_state("speaking")
                 # turn_complete normally reopens the mic; this is the fallback
@@ -345,6 +400,7 @@ class Helper:
             self._show_handy_words(self.turn_text)
         elif len(LATIN_LETTER.findall(self.turn_text)) >= OFF_LANGUAGE_LATIN_LETTERS:
             print(f"Muted an English-only model turn: {self.turn_text.strip()!r}")
+            self._log("muted", self.turn_text.strip())
             self.turn_muted = True
             self._discard_queued_audio()
 
@@ -353,15 +409,20 @@ class Helper:
         if self.new_child_line:
             self.child_text = ""
             self.new_child_line = False
+            self.child_logged = False
         self.child_text += text
         self.heard_child = True
+        self.hint_offered = False      # the child answered: the next question may get a hint
         self.new_handy_line = True
-        self.screen.send("you", self._clean_transcript(self.child_text))
+        if SHOW_CHILD_TEXT:
+            self.screen.send("you", self._clean_transcript(self.child_text))
 
     def _show_handy_words(self, text):
         if self.new_handy_line:
+            self._log_pending_lines()      # the child's line is complete
             self.handy_text = ""
             self.new_handy_line = False
+            self.handy_logged = False
         self.handy_text += text
         self.new_child_line = True
         self.screen.send("handy", self._clean_transcript(self.handy_text))
@@ -400,11 +461,81 @@ class Helper:
             self.model_is_speaking.clear()
             self._set_screen_state("listening")
             self._discard_queued_microphone_audio()
+            self._start_hint_timer()
         except asyncio.CancelledError:
             # Expected behavior when a task is cancelled by _cancel_microphone_resume
             pass
         except Exception as e:
             print(f"Unexpected error: {e}")
+
+    def _start_hint_timer(self):
+        """Offer a hint if the child stays silent after the tutor spoke (once per question)."""
+        self._cancel_hint_timer()
+        if HINT_SILENCE_SECONDS <= 0 or self.session is None or self.hint_offered:
+            return
+        self.hint_quiet_since = asyncio.get_running_loop().time()
+        self.hint_task = asyncio.create_task(self._offer_hint_after_silence(self.session))
+
+    def _cancel_hint_timer(self):
+        if self.hint_task and not self.hint_task.done():
+            self.hint_task.cancel()
+        self.hint_task = None
+
+    async def _offer_hint_after_silence(self, session):
+        # Never raises: a failure here must not disturb the audio tasks.
+        loop = asyncio.get_running_loop()
+        try:
+            while True:
+                left = self.hint_quiet_since + HINT_SILENCE_SECONDS - loop.time()
+                if left <= 0:
+                    break
+                await asyncio.sleep(left)   # a loud sound moves hint_quiet_since forward
+            if self.model_is_speaking.is_set() or self.hint_offered:
+                return
+            self.hint_offered = True
+            print(f"The child was silent for {HINT_SILENCE_SECONDS:g}s: asking the tutor to offer a hint.")
+            self._log("event", "silence: asked the tutor to offer a hint")
+            await session.send_realtime_input(text=HINT_NOTE)
+        except asyncio.CancelledError:
+            pass
+        except Exception as error:
+            print(f"WARNING: could not send the hint note: {error}")
+
+    def _open_log(self):
+        """A UTF-8 transcript of the session, readable in Notepad (Hebrew included)."""
+        try:
+            LOGS_DIR.mkdir(exist_ok=True)
+            path = LOGS_DIR / f"session-{datetime.now():%Y-%m-%d_%H-%M-%S}.txt"
+            self.log_file = open(path, "a", encoding="utf-8")
+            print(f"Log: {path}")
+        except OSError as error:
+            print(f"WARNING: no session log ({error})")
+            self.log_file = None
+
+    def _log(self, who, text):
+        if not self.log_file or not text.strip():
+            return
+        try:
+            self.log_file.write(f"{datetime.now():%H:%M:%S} {who}: {text}\n")
+            self.log_file.flush()
+        except (OSError, ValueError):
+            pass
+
+    def _log_pending_lines(self):
+        if not self.child_logged:
+            self._log("child", self._clean_transcript(self.child_text))
+            self.child_logged = True
+        if not self.handy_logged:
+            self._log("tutor", self._clean_transcript(self.handy_text))
+            self.handy_logged = True
+
+    def _close_log(self):
+        if self.log_file:
+            try:
+                self.log_file.close()
+            except OSError:
+                pass
+            self.log_file = None
 
     def _discard_queued_audio(self):
         while not self.output_audio.empty():
@@ -459,14 +590,15 @@ class Helper:
     async def _perform_gesture_sequence(self, steps):
         async with self.gesture_lock:
             # Each call starts with a clean caption; steps without one keep
-            # the caption of the step before (e.g. a thumbs up after "4").
+            # the caption of the step before (e.g. the second digit of "42").
             caption = ""
             for fingers, step_caption in steps:
                 if step_caption is not None:
                     caption = step_caption
                 self.screen.send("hand", {"fingers": fingers, "caption": caption})
+                self._log("hand", f"{fingers} {caption}".strip())
                 await asyncio.to_thread(self.controller.send_fingers, fingers)
-                await asyncio.sleep(1)
+                await asyncio.sleep(STEP_SECONDS)
 
     async def _shutdown_hand(self):
         """Cancel active gestures, close the hand and release the serial port."""

@@ -49,6 +49,15 @@ cloud). Works on Windows and Linux.
    `MY_API_KEY`. Keep `.env` private; never share or commit it.
 4. **Run:** `python handy_helper.py` (on Linux, `python3`).
 
+Each session is written to `logs/session-<date>_<time>.txt` (UTF-8, opens in
+Notepad with Hebrew intact): the child's and the tutor's words, every gesture
+and caption, hint offers and muted turns. Useful for checking the tutor, and
+because Windows terminals often can't show Hebrew.
+
+The child's words come from a separate speech-to-text that is less accurate
+than what Gemini itself understands, so a wrong line on the screen does not
+mean Gemini misheard. Hide it with `HANDY_SHOW_CHILD_TEXT=0`.
+
 The child's screen opens at `http://localhost:8080`. Stop with Ctrl+C or by
 saying goodbye; the hand always closes on exit. To check the hand alone, with
 no AI and no key: `python examples/count_to_five.py`.
@@ -68,9 +77,23 @@ no AI and no key: `python examples/count_to_five.py`.
   driver on Windows. Search for "CH340 driver", install it and reconnect.
 - **Close the Arduino IDE's Serial Monitor** before running: only one program
   can use the port at a time.
-- **Microphone or speaker:** the system defaults are used. To pick others, run
-  `python -m sounddevice` to list devices, then set `HANDY_INPUT_DEVICE` /
-  `HANDY_OUTPUT_DEVICE` in `.env` to a device number or part of its name.
+- **pip warnings:** "scripts … not on PATH" and, with Anaconda, an
+  `httpcore`/`h11` conflict are harmless for this project.
+- **HTTP 404 when connecting:** `pip show google-genai` must show a 2.x
+  version; version 3 fails to connect. `pip install -r requirements.txt`
+  installs the right one.
+- **No sound:** the tutor only speaks after it hears the child, so silence can
+  mean the microphone is blocked. Run `python examples/audio_check.py`: it plays
+  a tone, records 3 seconds and plays them back with the app's settings.
+  - If the recording is silent: *Settings › Privacy & security › Microphone*,
+    turn on *Let desktop apps access your microphone*.
+  - If the tone is not heard, the sound is going to another output (e.g. a
+    monitor). Run `python examples/audio_check.py --find-speaker`: it plays the
+    tone on each output in turn and prints the `HANDY_OUTPUT_DEVICE=…` line for
+    the one you hear.
+  - The app prints the microphone and speaker it uses at startup. To pick
+    others, set `HANDY_INPUT_DEVICE` / `HANDY_OUTPUT_DEVICE` in `.env` to a
+    device number or part of its name (the check script lists them).
 
 ### Settings
 
@@ -85,6 +108,9 @@ All settings live in `.env` (see `.env.example`):
 | `HANDY_VOICE` | `Aoede` | the tutor's voice (e.g. `Puck`, `Charon`) |
 | `HANDY_INPUT_DEVICE` | system default | microphone: number or part of the name |
 | `HANDY_OUTPUT_DEVICE` | system default | speaker: number or part of the name |
+| `HANDY_STEP_SECONDS` | `2.5` | how long each gesture step is held |
+| `HANDY_HINT_SECONDS` | `20` | after the tutor speaks, this much silence makes it offer a hint (once per question); `0` turns it off |
+| `HANDY_SHOW_CHILD_TEXT` | `1` | set `0` to hide the child's words on the screen (see below) |
 | `HANDY_UI_PORT` | `8080` | port of the screen server |
 | `HANDY_OPEN_BROWSER` | `1` | set `0` to not open a browser tab |
 | `HANDY_HEBREW_ONLY` | `1` | mute model turns with no Hebrew (the model voicing its reasoning in English); set `0` for a prompt in another language |
@@ -125,7 +151,7 @@ The model gets two tools, declared in `handy_helper.py`:
 
 - `perform_hand_sequence(steps)`: 1–10 steps, each
   `{"fingers": [0-4…], "caption": "optional text for the screen"}`. Validated
-  in Python before anything moves; one second per step; a new call cancels the
+  in Python before anything moves; each step held for `HANDY_STEP_SECONDS`; a new call cancels the
   running one.
 - `end_session()`: called after the tutor says goodbye.
 
