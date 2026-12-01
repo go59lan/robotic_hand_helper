@@ -36,23 +36,58 @@ project can replace or extend one layer without touching the others.
 
 ## Setup and run
 
-```bash
-pip install -r requirements.txt
-echo "MY_API_KEY=<your Gemini API key>" > .env
-python3 handy_helper.py
-```
+Needs Python 3.10 or newer and an internet connection (Gemini Live runs in the
+cloud). Works on Windows and Linux.
+
+1. **Arduino:** install the [Arduino IDE](https://www.arduino.cc/en/software),
+   add the *Adafruit PWM Servo Driver* library (Library Manager), open
+   `handy_helper.ino` (let the IDE move it into a `handy_helper` folder) and
+   upload it to the Uno.
+2. **Python libraries:** open a terminal in the project folder and run
+   `pip install -r requirements.txt`.
+3. **Settings:** copy `.env.example` to `.env` and put your Gemini API key in
+   `MY_API_KEY`. Keep `.env` private; never share or commit it.
+4. **Run:** `python handy_helper.py` (on Linux, `python3`).
 
 The child's screen opens at `http://localhost:8080`. Stop with Ctrl+C or by
-saying goodbye; the hand always closes on exit.
+saying goodbye; the hand always closes on exit. To check the hand alone, with
+no AI and no key: `python examples/count_to_five.py`.
 
-Optional settings (environment or `.env`):
+### Windows notes
+
+- **Python:** install from [python.org](https://www.python.org/downloads/) and
+  tick *Add python.exe to PATH*. Use `python` (or `py`) instead of `python3`.
+- **Copying the settings file:** `copy .env.example .env` in Command Prompt,
+  or `Copy-Item .env.example .env` in PowerShell. Windows may hide the leading
+  dot; edit the file with Notepad.
+- **Arduino port:** found automatically. If several boards are connected, or
+  none is found, the error lists the ports; set `HAND_SERIAL_PORT=COM3` (your
+  number) in `.env`. The number also appears in the Arduino IDE under
+  *Tools › Port* and in Device Manager under *Ports (COM & LPT)*.
+- **No port at all:** many Uno clones use a CH340 USB chip, which needs its
+  driver on Windows. Search for "CH340 driver", install it and reconnect.
+- **Close the Arduino IDE's Serial Monitor** before running: only one program
+  can use the port at a time.
+- **Microphone or speaker:** the system defaults are used. To pick others, run
+  `python -m sounddevice` to list devices, then set `HANDY_INPUT_DEVICE` /
+  `HANDY_OUTPUT_DEVICE` in `.env` to a device number or part of its name.
+
+### Settings
+
+All settings live in `.env` (see `.env.example`):
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `MY_API_KEY` | (required) | your Gemini API key |
 | `HANDY_PROMPT` | `math_he` | which file in `prompts/` defines the tutor |
-| `HAND_SERIAL_PORT` | `/dev/ttyACM0` | the Uno's serial port |
+| `HAND_SERIAL_PORT` | found automatically | the Uno's port, e.g. `COM3` or `/dev/ttyACM0` |
+| `HANDY_MODEL` | `gemini-3.8-live` | the Gemini Live model |
+| `HANDY_VOICE` | `Aoede` | the tutor's voice (e.g. `Puck`, `Charon`) |
+| `HANDY_INPUT_DEVICE` | system default | microphone: number or part of the name |
+| `HANDY_OUTPUT_DEVICE` | system default | speaker: number or part of the name |
 | `HANDY_UI_PORT` | `8080` | port of the screen server |
 | `HANDY_OPEN_BROWSER` | `1` | set `0` to not open a browser tab |
+| `HANDY_HEBREW_ONLY` | `1` | mute model turns with no Hebrew (the model voicing its reasoning in English); set `0` for a prompt in another language |
 
 ## Layer interfaces
 
@@ -106,9 +141,7 @@ the teaching style and how to use the hand. Two are included:
 - `math_he`: the arithmetic tutor (default)
 - `rps_he`: a game of rock, paper, scissors
 
-```bash
-HANDY_PROMPT=rps_he python3 handy_helper.py
-```
+To switch, set `HANDY_PROMPT=rps_he` in `.env` and run the app again.
 
 ### 5. Screen events (WebSocket)
 

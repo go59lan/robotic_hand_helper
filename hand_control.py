@@ -3,6 +3,31 @@ import threading
 import time
 
 import serial
+from serial.tools import list_ports
+
+# USB vendor ids of the Arduino boards and their common USB-serial chips
+# (genuine Arduino, CH340 clones, FTDI, CP210x).
+ARDUINO_USB_VENDORS = {0x2341, 0x2A03, 0x1A86, 0x0403, 0x10C4}
+
+
+def find_arduino_port():
+    """Return the serial port to use: HAND_SERIAL_PORT, else the one Arduino found.
+
+    Port names differ per system (/dev/ttyACM0 on Linux, COM3 on Windows), so
+    the default is to look for the board instead of guessing a name.
+    """
+    configured = os.getenv("HAND_SERIAL_PORT")
+    if configured:
+        return configured
+    ports = list(list_ports.comports())
+    arduinos = [p for p in ports
+                if p.vid in ARDUINO_USB_VENDORS or "arduino" in (p.description or "").lower()]
+    if len(arduinos) == 1:
+        print(f"Hand: using {arduinos[0].device} ({arduinos[0].description})")
+        return arduinos[0].device
+    found = ", ".join(f"{p.device} ({p.description})" for p in ports) or "none"
+    reason = "No Arduino found" if not arduinos else "More than one possible Arduino"
+    raise RuntimeError(f"{reason}. Serial ports: {found}. Set HAND_SERIAL_PORT in .env, e.g. COM3.")
 
 
 class HandControl:
@@ -14,7 +39,7 @@ class HandControl:
         self.lock = threading.Lock()
 
         self.arduino = serial.Serial(
-            os.getenv("HAND_SERIAL_PORT", "/dev/ttyACM0"),
+            find_arduino_port(),
             115200,
             timeout=1
         )

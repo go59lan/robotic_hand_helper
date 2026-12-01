@@ -2,9 +2,10 @@
 
 Shows that the hardware layer stands on its own. Run from the project root:
 
-    python3 examples/count_to_five.py
+    python examples/count_to_five.py
 
-Set HAND_SERIAL_PORT if the Arduino is not on /dev/ttyACM0.
+The Arduino's port is found automatically; set HAND_SERIAL_PORT in .env to
+choose one (e.g. COM3 on Windows).
 """
 import sys
 import time
@@ -12,7 +13,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from dotenv import load_dotenv  # noqa: E402
+
 from hand_control import HandControl  # noqa: E402
+
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 COUNT = [[1], [1, 2], [1, 2, 3], [1, 2, 3, 4], [0, 1, 2, 3, 4]]
 

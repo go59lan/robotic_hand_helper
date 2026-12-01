@@ -3,6 +3,7 @@ import asyncio
 import math
 import os
 import re
+import sys
 from pathlib import Path
 
 import sounddevice as sd
@@ -15,7 +16,17 @@ from hand_control import HandControl
 from screen import Screen
 
 
-MODEL = "gemini-3.8-live"
+# Settings come from .env next to this file (see .env.example), so they are
+# read before the constants below.
+load_dotenv(Path(__file__).parent / ".env")
+
+# Some Windows terminals can't print Hebrew; print a placeholder instead of crashing.
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(errors="replace")
+
+MODEL = os.getenv("HANDY_MODEL", "gemini-3.8-live")
+VOICE = os.getenv("HANDY_VOICE", "Aoede")  # Aoede, Puck and Charon have good energy
 # The tutor's behaviour lives in prompts/<name>.txt; HANDY_PROMPT picks one,
 # so a new subject is a new text file, not a code change.
 PROMPTS_DIR = Path(__file__).parent / "prompts"
@@ -32,9 +43,24 @@ SPEECH_RMS = 600  # mic loudness (int16 RMS) that counts as the child talking
 LEVEL_INTERVAL_SECONDS = 0.1  # how often the screen's mic meter updates
 THINKING_SILENCE_SECONDS = 0.7  # quiet time after the child spoke = "thinking"
 MAX_CAPTION_LENGTH = 24
+# The model sometimes voices its own reasoning in English ("no input, no
+# response needed"). A turn whose transcript reaches this many Latin letters
+# without a single Hebrew letter is muted. HANDY_HEBREW_ONLY=0 turns this off,
+# e.g. for a prompt that teaches English.
+OFF_LANGUAGE_LATIN_LETTERS = 12
+HEBREW_LETTER = re.compile(r"[\u05d0-\u05ea]")
+LATIN_LETTER = re.compile(r"[A-Za-z]")
 # Transcripts sometimes contain markup like "<no speech>" or "{pause}". The
 # last alternative hides a tag that is still arriving ("<no").
 TRANSCRIPT_MARKUP = re.compile(r"<[^<>]*>|\{[^{}]*\}|[<{][^<>{}]*$")
+
+
+def audio_device(variable):
+    """None (the system default), a device number, or part of a device name."""
+    value = os.getenv(variable, "").strip()
+    if not value:
+        return None
+    return int(value) if value.isdigit() else value
 
 
 def load_prompt(name):
@@ -49,7 +75,6 @@ class Helper:
     """A real-time voice assistant that can safely trigger hand gestures."""
 
     def __init__(self):
-        load_dotenv()
         api_key = os.getenv("MY_API_KEY")
         if not api_key:
             raise RuntimeError("MY_API_KEY is not set.")
@@ -73,6 +98,10 @@ class Helper:
         self.screen_state = None
         self.child_text = ""
         self.handy_text = ""
+        self.hebrew_only = os.getenv("HANDY_HEBREW_ONLY", "1") != "0"
+        self.turn_text = ""          # everything the model said in this turn
+        self.turn_has_hebrew = False
+        self.turn_muted = False
         self.new_child_line = True
         self.new_handy_line = True
         self.heard_child = False
@@ -93,7 +122,7 @@ class Helper:
             speech_config=types.SpeechConfig(
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                        voice_name="Aoede" # Aoede, Puck, or Charon often have good energy
+                        voice_name=VOICE
                     )
                 )
             )
@@ -167,6 +196,7 @@ class Helper:
 
     def _input_stream(self):
         return sd.RawInputStream(
+            device=audio_device("HANDY_INPUT_DEVICE"),
             samplerate=INPUT_SAMPLE_RATE,
             blocksize=INPUT_BLOCK_SIZE,
             channels=1,
@@ -177,6 +207,7 @@ class Helper:
     @staticmethod
     def _output_stream():
         return sd.RawOutputStream(
+            device=audio_device("HANDY_OUTPUT_DEVICE"),
             samplerate=OUTPUT_SAMPLE_RATE,
             channels=1,
             dtype="int16",
@@ -261,25 +292,27 @@ class Helper:
             print(get_display(f"You: {transcript}"))
             self._show_child_words(transcript)
         if content.output_transcription and content.output_transcription.text:
-            transcript = content.output_transcription.text
-            print(get_display(f"Gemini: {transcript}"))
-            self._show_handy_words(transcript)
+            self._on_model_words(content.output_transcription.text)
 
         if content.interrupted:
             self._discard_queued_audio()
             self._cancel_microphone_resume()
             self.model_is_speaking.clear()
             self._set_screen_state("listening")
+            self._start_model_turn()
 
         if content.turn_complete:
             self.new_handy_line = True
             self._schedule_microphone_resume(ECHO_TAIL_SECONDS)
+            self._start_model_turn()
 
         if not content.model_turn:
             return False
 
         for part in content.model_turn.parts:
             if part.inline_data and part.inline_data.data:
+                if self.turn_muted:
+                    continue
                 audio = part.inline_data.data
                 self.model_is_speaking.set()
                 self.heard_child = False
@@ -290,6 +323,30 @@ class Helper:
                 self.output_audio.put_nowait(audio)
 
         return False
+
+    def _start_model_turn(self):
+        self.turn_text = ""
+        self.turn_has_hebrew = False
+        self.turn_muted = False
+
+    def _on_model_words(self, text):
+        """Show the model's words, unless the turn is reasoning voiced in English."""
+        if self.turn_muted:
+            return
+        self.turn_text += text
+        if not self.hebrew_only or self.turn_has_hebrew:
+            print(get_display(f"Gemini: {text}"))
+            self._show_handy_words(text)
+            return
+        if HEBREW_LETTER.search(self.turn_text):
+            # Hebrew arrived: show everything held back so far in this turn.
+            self.turn_has_hebrew = True
+            print(get_display(f"Gemini: {self.turn_text}"))
+            self._show_handy_words(self.turn_text)
+        elif len(LATIN_LETTER.findall(self.turn_text)) >= OFF_LANGUAGE_LATIN_LETTERS:
+            print(f"Muted an English-only model turn: {self.turn_text.strip()!r}")
+            self.turn_muted = True
+            self._discard_queued_audio()
 
     def _show_child_words(self, text):
         # Transcripts arrive in small pieces; join them into one line per turn.
