@@ -45,6 +45,9 @@ LEVEL_INTERVAL_SECONDS = 0.1  # how often the screen's mic meter updates
 THINKING_SILENCE_SECONDS = 0.7  # quiet time after the child spoke = "thinking"
 MAX_CAPTION_LENGTH = 24
 STEP_SECONDS = float(os.getenv("HANDY_STEP_SECONDS", "2.5"))  # how long each gesture step is held
+# The hand closes into a fist for this long before every gesture, so two numbers
+# in a row (e.g. 2 then 2) are seen as two separate gestures. 0 turns it off.
+RESET_SECONDS = float(os.getenv("HANDY_RESET_SECONDS", "1"))
 # After the tutor finishes speaking, this much silence from the child makes the
 # app ask the tutor to offer a hint (once per question). 0 turns it off.
 HINT_SILENCE_SECONDS = float(os.getenv("HANDY_HINT_SECONDS", "20"))
@@ -595,6 +598,10 @@ class Helper:
             for fingers, step_caption in steps:
                 if step_caption is not None:
                     caption = step_caption
+                if RESET_SECONDS > 0 and fingers:      # a fist (0) needs no reset
+                    self.screen.send("hand", {"fingers": [], "caption": caption})
+                    await asyncio.to_thread(self.controller.send_fingers, [])
+                    await asyncio.sleep(RESET_SECONDS)
                 self.screen.send("hand", {"fingers": fingers, "caption": caption})
                 self._log("hand", f"{fingers} {caption}".strip())
                 await asyncio.to_thread(self.controller.send_fingers, fingers)

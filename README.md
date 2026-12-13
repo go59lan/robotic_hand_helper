@@ -109,6 +109,7 @@ All settings live in `.env` (see `.env.example`):
 | `HANDY_INPUT_DEVICE` | system default | microphone: number or part of the name |
 | `HANDY_OUTPUT_DEVICE` | system default | speaker: number or part of the name |
 | `HANDY_STEP_SECONDS` | `2.5` | how long each gesture step is held |
+| `HANDY_RESET_SECONDS` | `1` | the hand closes into a fist for this long before every gesture; `0` turns it off |
 | `HANDY_HINT_SECONDS` | `20` | after the tutor speaks, this much silence makes it offer a hint (once per question); `0` turns it off |
 | `HANDY_SHOW_CHILD_TEXT` | `1` | set `0` to hide the child's words on the screen (see below) |
 | `HANDY_UI_PORT` | `8080` | port of the screen server |
