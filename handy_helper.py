@@ -13,7 +13,7 @@ from google import genai
 from google.genai import types
 from bidi.algorithm import get_display
 
-from hand_control import HandControl
+from hand_control import HandControl, SimulatedHand
 from screen import Screen
 
 
@@ -44,6 +44,8 @@ SPEECH_RMS = 600  # mic loudness (int16 RMS) that counts as the child talking
 LEVEL_INTERVAL_SECONDS = 0.1  # how often the screen's mic meter updates
 THINKING_SILENCE_SECONDS = 0.7  # quiet time after the child spoke = "thinking"
 MAX_CAPTION_LENGTH = 24
+# Debug without the hardware: everything runs except the Arduino and the hand.
+SIMULATE_HAND = "--no-hand" in sys.argv or os.getenv("HANDY_SIMULATE_HAND", "0") == "1"
 STEP_SECONDS = float(os.getenv("HANDY_STEP_SECONDS", "2.5"))  # how long each gesture step is held
 # The hand closes into a fist for this long before every gesture, so two numbers
 # in a row (e.g. 2 then 2) are seen as two separate gestures. 0 turns it off.
@@ -110,7 +112,7 @@ class Helper:
             raise RuntimeError(f"MY_API_KEY is not set. Put it in {env_path} (copy .env.example).{hint}")
 
         self.client = genai.Client(api_key=api_key)
-        self.controller = HandControl()
+        self.controller = SimulatedHand() if SIMULATE_HAND else HandControl()
         self.input_audio = asyncio.Queue(maxsize=100)
         # Unbounded: the model sends speech faster than real time, and dropping
         # chunks would skip words in the middle of an answer.
@@ -169,6 +171,8 @@ class Helper:
               f"speaker = {describe_audio_device('HANDY_OUTPUT_DEVICE', 'output')}")
         print("Connecting to Gemini Live. Start speaking; press Ctrl+C to stop.")
         self._open_log()
+        if SIMULATE_HAND:
+            self._log("event", "simulated hand (no Arduino)")
         try:
             await self.screen.start()
             self._set_screen_state("connecting")
@@ -718,4 +722,8 @@ class Helper:
         return declaration
 
 if __name__ == "__main__":
-    asyncio.run(Helper().run())
+    try:
+        asyncio.run(Helper().run())
+    except KeyboardInterrupt:
+        # Ctrl+C: the hand was already closed during shutdown.
+        print("Stopped.")

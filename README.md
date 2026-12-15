@@ -62,6 +62,15 @@ The child's screen opens at `http://localhost:8080`. Stop with Ctrl+C or by
 saying goodbye; the hand always closes on exit. To check the hand alone, with
 no AI and no key: `python examples/count_to_five.py`.
 
+### Without the hand (debug mode)
+
+`python handy_helper.py --no-hand` runs everything except the Arduino and the
+hand: microphone, speaker, Gemini, the screen (which draws the hand for every
+gesture), the hint timer and the session log. Each hand command is printed
+instead of sent, e.g. `Hand (simulated): 01111`. `HANDY_SIMULATE_HAND=1` in
+`.env` does the same. It never switches on by itself, so a missing Arduino is
+still reported as an error.
+
 ### Windows notes
 
 - **Python:** install from [python.org](https://www.python.org/downloads/) and
@@ -102,6 +111,7 @@ All settings live in `.env` (see `.env.example`):
 | Variable | Default | Meaning |
 |---|---|---|
 | `MY_API_KEY` | (required) | your Gemini API key |
+| `HANDY_SIMULATE_HAND` | `0` | `1` runs without the Arduino and the hand (same as `--no-hand`) |
 | `HANDY_PROMPT` | `math_he` | which file in `prompts/` defines the tutor |
 | `HAND_SERIAL_PORT` | found automatically | the Uno's port, e.g. `COM3` or `/dev/ttyACM0` |
 | `HANDY_MODEL` | `gemini-3.8-live` | the Gemini Live model |

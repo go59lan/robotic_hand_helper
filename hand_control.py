@@ -10,6 +10,11 @@ from serial.tools import list_ports
 ARDUINO_USB_VENDORS = {0x2341, 0x2A03, 0x1A86, 0x0403, 0x10C4}
 
 
+def fingers_to_command(fingers):
+    """The complete hand position, one character per finger: [0, 2] -> "10100"."""
+    return "".join("1" if finger in fingers else "0" for finger in range(5))
+
+
 def find_arduino_port():
     """Return the serial port to use: HAND_SERIAL_PORT, else the one Arduino found.
 
@@ -27,7 +32,8 @@ def find_arduino_port():
         return arduinos[0].device
     found = ", ".join(f"{p.device} ({p.description})" for p in ports) or "none"
     reason = "No Arduino found" if not arduinos else "More than one possible Arduino"
-    raise RuntimeError(f"{reason}. Serial ports: {found}. Set HAND_SERIAL_PORT in .env, e.g. COM3.")
+    raise RuntimeError(f"{reason}. Serial ports: {found}. Set HAND_SERIAL_PORT in .env, e.g. COM3, "
+                       "or run with --no-hand to try everything else without the hand.")
 
 
 class HandControl:
@@ -54,7 +60,7 @@ class HandControl:
         # Send the complete hand position, e.g. [0, 2] -> "10100".
         # The Arduino sets every finger to match, so the two sides can never
         # drift out of sync the way they could with toggle commands.
-        command = "".join("1" if finger in fingers else "0" for finger in range(5))
+        command = fingers_to_command(fingers)
 
         with self.lock:
             self.arduino.write((command + "\n").encode())
@@ -67,3 +73,20 @@ class HandControl:
     def close(self):
         with self.lock:
             self.arduino.close()
+
+
+class SimulatedHand:
+    """Stands in for the hand when there is no Arduino (run with --no-hand).
+
+    Same interface as HandControl, no serial port: each command is printed,
+    and the screen still shows the hand drawing for every gesture.
+    """
+
+    def __init__(self):
+        print("Hand: simulated (no Arduino). Gestures show on the screen and in the log.")
+
+    def send_fingers(self, fingers):
+        print(f"Hand (simulated): {fingers_to_command(fingers)}")
+
+    def close(self):
+        pass
