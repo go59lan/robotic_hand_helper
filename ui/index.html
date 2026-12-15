@@ -38,6 +38,31 @@
     overflow: hidden;
   }
 
+  /* Project name and the HIT logo, quiet so the status stays the focus. */
+  #brand {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 3vw;
+  }
+  #brand h1 {
+    margin: 0;
+    font-size: clamp(1.1rem, 2.4vw, 2rem);
+    font-weight: 700;
+    line-height: 1.2;
+    color: var(--text);
+  }
+  #brand .logo {
+    flex: none;
+    display: flex;
+    background: #ffffff;
+    border-radius: 1rem;
+    padding: 0.6vh 0.8vw;
+    box-shadow: 0 2px 10px rgba(60, 50, 90, .08);
+  }
+  #brand .logo img { height: 7vh; width: auto; display: block; }
+
   /* Whose turn is it? The biggest, clearest thing on the screen. */
   #status {
     --c: var(--idle);
@@ -129,7 +154,7 @@
     from { transform: scale(.6); opacity: 0; }
     to   { transform: scale(1); opacity: 1; }
   }
-  #hand { height: min(42vh, 60vw); width: auto; }
+  #hand { height: 100%; max-height: min(42vh, 60vw); width: auto; }
   #hand.mirrored { transform: scaleX(-1); }
   #hand .palm { fill: var(--palm); }
   #hand .finger {
@@ -179,6 +204,11 @@
 </style>
 </head>
 <body>
+
+<header id="brand">
+  <h1>עוזר למידה בחשבון למתחילים באמצעות יד רובוטית</h1>
+  <div class="logo"><img src="hit-logo.png" alt="מכון טכנולוגי חולון HIT"></div>
+</header>
 
 <div id="status" data-state="offline" role="status" aria-live="polite">
   <span class="icon" aria-hidden="true">
