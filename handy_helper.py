@@ -4,10 +4,12 @@ import math
 import os
 import re
 import sys
+import traceback
 from datetime import datetime
 from pathlib import Path
 
 import sounddevice as sd
+import websockets
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -35,7 +37,16 @@ DEFAULT_PROMPT = "math_he"
 INPUT_SAMPLE_RATE = 16_000
 OUTPUT_SAMPLE_RATE = 24_000
 INPUT_BLOCK_SIZE = 320  # 20 ms of 16 kHz mono audio
-ECHO_TAIL_SECONDS = 0.5
+# Extra quiet time after the tutor's audio before the mic reopens, on top of the
+# speaker's own latency. Raise it if the app hears itself (e.g. loud speakers).
+ECHO_TAIL_SECONDS = float(os.getenv("HANDY_ECHO_TAIL_SECONDS", "0.5"))
+# How long the child must be quiet before Gemini decides they finished speaking.
+# Longer avoids answering half a sentence (and then answering again); shorter
+# answers sooner.
+TURN_SILENCE_MS = int(os.getenv("HANDY_TURN_SILENCE_MS", "800"))
+# A dropped connection is resumed this many times in a row before giving up.
+MAX_RECONNECT_ATTEMPTS = 4
+RECONNECTABLE = (websockets.exceptions.ConnectionClosed, OSError, asyncio.TimeoutError, TimeoutError)
 # If Gemini stops sending audio but never sends turn_complete, reopen the mic
 # after this much quiet so the child isn't locked out.
 MISSING_TURN_END_SECONDS = 3
@@ -126,12 +137,15 @@ class Helper:
         self.last_playback_progress = 0.0
         self.resume_microphone_task = None
         self.session = None
+        self.resume_handle = None      # lets a dropped session continue the same conversation
+        self.output_latency = 0.0      # seconds of audio still in the speaker after a write
         self.hint_task = None
         self.hint_quiet_since = 0.0   # silence is measured from here
         self.hint_offered = False     # one offer per question; reset when the child speaks
         self.log_file = None
         self.child_logged = True
         self.handy_logged = True
+        self.last_speaker = None       # "child" or "tutor": spots the tutor speaking twice in a row
 
         self.screen = Screen()
         self.screen_state = None
@@ -149,10 +163,8 @@ class Helper:
 
         self.instructions = load_prompt(os.getenv("HANDY_PROMPT", DEFAULT_PROMPT))
 
-    async def run(self):
-        """Keep one low-latency audio session open until Ctrl+C is pressed."""
-        self.audio_loop = asyncio.get_running_loop()
-        config = types.LiveConnectConfig(
+    def _live_config(self):
+        return types.LiveConnectConfig(
             response_modalities=["AUDIO"],
             system_instruction=self.instructions,
             tools=[types.Tool(function_declarations=[self._gesture_tool(), self._end_session_tool()])],
@@ -160,13 +172,26 @@ class Helper:
             output_audio_transcription=types.AudioTranscriptionConfig(),
             speech_config=types.SpeechConfig(
                 voice_config=types.VoiceConfig(
-                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                        voice_name=VOICE
-                    )
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE)
                 )
-            )
+            ),
+            # Resume the same conversation after a dropped connection, and let
+            # long sessions continue past the server's context limit.
+            realtime_input_config=types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
+                    silence_duration_ms=TURN_SILENCE_MS,
+                )
+            ),
+            session_resumption=types.SessionResumptionConfig(handle=self.resume_handle),
+            context_window_compression=types.ContextWindowCompressionConfig(
+                sliding_window=types.SlidingWindow()
+            ),
         )
 
+    async def run(self):
+        """Keep a low-latency audio session open until goodbye or Ctrl+C, reconnecting if it drops."""
+        self.audio_loop = asyncio.get_running_loop()
         print(f"Audio: microphone = {describe_audio_device('HANDY_INPUT_DEVICE', 'input')}, "
               f"speaker = {describe_audio_device('HANDY_OUTPUT_DEVICE', 'output')}")
         print("Connecting to Gemini Live. Start speaking; press Ctrl+C to stop.")
@@ -175,16 +200,30 @@ class Helper:
             self._log("event", "simulated hand (no Arduino)")
         try:
             await self.screen.start()
-            self._set_screen_state("connecting")
-            async with self.client.aio.live.connect(
-                model=MODEL,
-                config=config,
-            ) as session:
-                self.session = session
-                with self._input_stream(), self._output_stream() as output_stream:
-                    self._set_screen_state("listening")
-                    await self._run_session(session, output_stream)
+            failures = 0
+            while True:
+                self._set_screen_state("connecting")
+                started = self.audio_loop.time()
+                try:
+                    ended = await self._connect_and_talk()
+                    reason = "the server asked to reconnect"
+                except RECONNECTABLE as error:
+                    ended, reason = False, f"{type(error).__name__}: {error}"
+                if ended:
+                    break
+                # A session that ran for a while resets the count of failures in a row.
+                failures = 1 if self.audio_loop.time() - started > 60 else failures + 1
+                if failures > MAX_RECONNECT_ATTEMPTS:
+                    raise RuntimeError(f"Could not reconnect to Gemini Live after {MAX_RECONNECT_ATTEMPTS} "
+                                       f"attempts ({reason}). Check the internet connection.")
+                if failures >= 2:
+                    self.resume_handle = None   # an old resume handle may be the problem
+                print(f"Connection to Gemini Live lost ({reason}). Reconnecting...")
+                self._log("event", f"connection lost ({reason}); reconnecting")
+                self._reset_conversation_audio()
+                await asyncio.sleep(min(2 * failures, 10))
         except Exception as error:
+            self._log("error", traceback.format_exc())
             if "HTTP 404" in str(error):
                 raise RuntimeError(
                     f"Gemini Live rejected the connection (HTTP 404): model {MODEL!r} is not available "
@@ -207,6 +246,29 @@ class Helper:
             await self.screen.close()
             self._log_pending_lines()
             self._close_log()
+
+    async def _connect_and_talk(self):
+        """One connection to Gemini Live. True if the conversation ended (goodbye)."""
+        async with self.client.aio.live.connect(model=MODEL, config=self._live_config()) as session:
+            self.session = session
+            try:
+                with self._input_stream(), self._output_stream() as output_stream:
+                    self.output_latency = float(output_stream.latency)
+                    print(f"Speaker latency: {self.output_latency * 1000:.0f} ms "
+                          f"(the mic reopens {ECHO_TAIL_SECONDS + self.output_latency:.2f} s after speech)")
+                    self._set_screen_state("listening")
+                    return await self._run_session(session, output_stream)
+            finally:
+                self.session = None
+
+    def _reset_conversation_audio(self):
+        """Forget half-played audio and mic state before reconnecting."""
+        self._discard_queued_audio()
+        self._discard_queued_microphone_audio()
+        self.model_is_speaking.clear()
+        self.output_write_in_progress = False
+        self.new_handy_line = True
+        self._start_model_turn()
 
     def _set_screen_state(self, state):
         """Show the child whose turn it is: connecting, listening, thinking, speaking or bye."""
@@ -251,6 +313,9 @@ class Helper:
                 if exception:
                     raise exception
 
+        # The receiver returns True after goodbye, False when the server asks to reconnect.
+        return bool(receiver in done and not receiver.cancelled() and receiver.result())
+
 
     def _input_stream(self):
         return sd.RawInputStream(
@@ -275,7 +340,10 @@ class Helper:
         if status:
             print(f"Microphone status: {status}")
         audio = bytes(indata)
-        self.audio_loop.call_soon_threadsafe(self._queue_microphone_audio, audio)
+        try:
+            self.audio_loop.call_soon_threadsafe(self._queue_microphone_audio, audio)
+        except RuntimeError:
+            pass  # the event loop already closed while shutting down
 
     def _queue_microphone_audio(self, audio):
         if self.model_is_speaking.is_set():
@@ -335,15 +403,21 @@ class Helper:
     async def _receive_model_events(self, session):
         while True:
             async for message in session.receive():
+                update = message.session_resumption_update
+                if update and update.resumable and update.new_handle:
+                    self.resume_handle = update.new_handle
+                if message.go_away:
+                    print(f"Gemini Live will close the connection soon ({message.go_away.time_left}); reconnecting.")
+                    return False
                 if message.server_content:
                     should_stop = await self._handle_server_content(message.server_content)
                     if should_stop:
-                        return
+                        return True    # the conversation ended (goodbye)
                 if message.tool_call:
                     # Capture the return value to know if we should stop
                     should_stop = await self._handle_tool_calls(session, message.tool_call.function_calls)
                     if should_stop:
-                        return
+                        return True    # the conversation ended (goodbye)
 
     async def _handle_server_content(self, content):
         if content.input_transcription and content.input_transcription.text:
@@ -417,9 +491,11 @@ class Helper:
             self.child_text = ""
             self.new_child_line = False
             self.child_logged = False
+            self.last_speaker = "child"
         self.child_text += text
         self.heard_child = True
         self.hint_offered = False      # the child answered: the next question may get a hint
+        self._cancel_hint_timer()      # the tutor is about to reply; no hint note on top of it
         self.new_handy_line = True
         if SHOW_CHILD_TEXT:
             self.screen.send("you", self._clean_transcript(self.child_text))
@@ -427,6 +503,10 @@ class Helper:
     def _show_handy_words(self, text):
         if self.new_handy_line:
             self._log_pending_lines()      # the child's line is complete
+            if self.last_speaker == "tutor" and not self.hint_offered:
+                print("Note: the tutor spoke again without the child speaking in between.")
+                self._log("event", "tutor spoke again without the child speaking in between")
+            self.last_speaker = "tutor"
             self.handy_text = ""
             self.new_handy_line = False
             self.handy_logged = False
@@ -462,7 +542,8 @@ class Helper:
 
                 await asyncio.sleep(0.02)
     
-            await asyncio.sleep(quiet_seconds)
+            # The last write is still in the speaker's buffer for output_latency seconds.
+            await asyncio.sleep(quiet_seconds + self.output_latency)
             if quiet_seconds == MISSING_TURN_END_SECONDS:
                 print("No turn_complete from Gemini; reopening the mic.")
             self.model_is_speaking.clear()
@@ -497,8 +578,8 @@ class Helper:
                 if left <= 0:
                     break
                 await asyncio.sleep(left)   # a loud sound moves hint_quiet_since forward
-            if self.model_is_speaking.is_set() or self.hint_offered:
-                return
+            if self.model_is_speaking.is_set() or self.hint_offered or self.heard_child:
+                return   # the tutor is talking, already offered, or the child just answered
             self.hint_offered = True
             print(f"The child was silent for {HINT_SILENCE_SECONDS:g}s: asking the tutor to offer a hint.")
             self._log("event", "silence: asked the tutor to offer a hint")
@@ -595,6 +676,13 @@ class Helper:
 
 
     async def _perform_gesture_sequence(self, steps):
+        try:
+            await self._run_gesture_steps(steps)
+        except Exception as error:   # never let a hand problem end the conversation
+            print(f"WARNING: gesture failed: {error}")
+            self._log("error", f"gesture failed: {error}")
+
+    async def _run_gesture_steps(self, steps):
         async with self.gesture_lock:
             # Each call starts with a clean caption; steps without one keep
             # the caption of the step before (e.g. the second digit of "42").

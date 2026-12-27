@@ -71,6 +71,24 @@ instead of sent, e.g. `Hand (simulated): 01111`. `HANDY_SIMULATE_HAND=1` in
 `.env` does the same. It never switches on by itself, so a missing Arduino is
 still reported as an error.
 
+### If the tutor hears itself
+
+The mic is muted while the tutor speaks and reopens after the speaker's latency
+(printed at startup as `Speaker latency: …`) plus `HANDY_ECHO_TAIL_SECONDS`.
+With loud speakers or a slow laptop the end of a sentence can still reach the
+mic: lower the volume, move the mic away from the speaker, or raise
+`HANDY_ECHO_TAIL_SECONDS` (e.g. `1`).
+
+If the tutor answers twice in a row, the terminal and the log say so ("the
+tutor spoke again without the child speaking in between"). Usual causes: the
+child paused mid-sentence and Gemini answered each half (raise
+`HANDY_TURN_SILENCE_MS`, e.g. to `1200`), or the tutor heard its own voice
+(see above).
+
+If the connection to Gemini drops (a weak network, or the server's session time
+limit), the app reconnects and continues the same conversation, up to 4 times
+in a row. Errors are written to the session log in `logs/`.
+
 ### Windows notes
 
 - **Python:** install from [python.org](https://www.python.org/downloads/) and
@@ -119,6 +137,8 @@ All settings live in `.env` (see `.env.example`):
 | `HANDY_INPUT_DEVICE` | system default | microphone: number or part of the name |
 | `HANDY_OUTPUT_DEVICE` | system default | speaker: number or part of the name |
 | `HANDY_STEP_SECONDS` | `2.5` | how long each gesture step is held |
+| `HANDY_TURN_SILENCE_MS` | `800` | how long the child must pause before the tutor answers; raise it if the tutor answers half a sentence |
+| `HANDY_ECHO_TAIL_SECONDS` | `0.5` | quiet time after the tutor's speech (on top of the speaker's latency) before the mic reopens |
 | `HANDY_RESET_SECONDS` | `1` | the hand closes into a fist for this long before every gesture; `0` turns it off |
 | `HANDY_HINT_SECONDS` | `20` | after the tutor speaks, this much silence makes it offer a hint (once per question); `0` turns it off |
 | `HANDY_SHOW_CHILD_TEXT` | `1` | set `0` to hide the child's words on the screen (see below) |

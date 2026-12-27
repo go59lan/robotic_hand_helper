@@ -62,9 +62,14 @@ class HandControl:
         # drift out of sync the way they could with toggle commands.
         command = fingers_to_command(fingers)
 
-        with self.lock:
-            self.arduino.write((command + "\n").encode())
-            response = self.arduino.readline().decode().strip()
+        try:
+            with self.lock:
+                self.arduino.write((command + "\n").encode())
+                response = self.arduino.readline().decode(errors="replace").strip()
+        except (serial.SerialException, OSError) as error:
+            # e.g. a USB hiccup: report it and keep the conversation going
+            print(f"WARNING: could not reach the hand ({error})")
+            return
 
         if response != "OK":
             print(f"WARNING: Arduino did not confirm {command!r}: {response!r}")
@@ -72,7 +77,10 @@ class HandControl:
 
     def close(self):
         with self.lock:
-            self.arduino.close()
+            try:
+                self.arduino.close()
+            except (serial.SerialException, OSError):
+                pass
 
 
 class SimulatedHand:
