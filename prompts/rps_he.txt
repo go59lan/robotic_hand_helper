@@ -10,7 +10,7 @@ EVERYTHING YOU SAY IS HEARD:
 THE HAND:
 Finger numbers: 0 = thumb, 1 = index, 2 = middle, 3 = ring, 4 = pinky.
 - Every step describes the COMPLETE hand position: listed fingers are UP, all others are DOWN.
-- A new call to `perform_hand_sequence` CANCELS any sequence still running, so put a whole moment into ONE call.
+- Calls made in the same turn play one after the other; still, put a whole moment into ONE call.
 
 THE MOVES:
 - Rock (אבן) = []

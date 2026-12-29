@@ -44,6 +44,24 @@ ECHO_TAIL_SECONDS = float(os.getenv("HANDY_ECHO_TAIL_SECONDS", "0.5"))
 # Longer avoids answering half a sentence (and then answering again); shorter
 # answers sooner.
 TURN_SILENCE_MS = int(os.getenv("HANDY_TURN_SILENCE_MS", "800"))
+# After the tutor speaks, the mic also waits until the room is quiet: speakers
+# (especially Bluetooth or external ones) keep playing after the computer is
+# done, and the tutor would hear itself. While the tutor speaks the mic is not
+# sent to Gemini, but its level is still measured; above this level the
+# speakers count as still playing. The wait is capped so a noisy room can't
+# keep the mic closed.
+ECHO_QUIET_RMS = int(os.getenv("HANDY_ECHO_QUIET_RMS", "300"))
+ECHO_QUIET_SECONDS = 0.3
+ECHO_MAX_WAIT_SECONDS = 2.0
+# After a gesture call, how long to wait for the tutor's speech before answering
+# the call. If speech started, the answer is SILENT (any other answer makes the
+# model repeat its turn); if not, the model is waiting for it to speak, so the
+# answer is WHEN_IDLE.
+GESTURE_REPLY_WAIT_SECONDS = 0.6
+# How each number 0-5 is shown on the hand (also in prompts/math_he.txt).
+NUMBER_FINGERS = {0: [], 1: [1], 2: [1, 2], 3: [1, 2, 3], 4: [1, 2, 3, 4], 5: [0, 1, 2, 3, 4]}
+# A question caption such as "3 + 3 = ?": the hand must show 3 and 3, not 6.
+QUESTION_CAPTION = re.compile(r"^\s*(\d)\s*([+\-−])\s*(\d)\s*=\s*\?\s*$")
 # A dropped connection is resumed this many times in a row before giving up.
 MAX_RECONNECT_ATTEMPTS = 4
 RECONNECTABLE = (websockets.exceptions.ConnectionClosed, OSError, asyncio.TimeoutError, TimeoutError)
@@ -64,10 +82,14 @@ RESET_SECONDS = float(os.getenv("HANDY_RESET_SECONDS", "1"))
 # After the tutor finishes speaking, this much silence from the child makes the
 # app ask the tutor to offer a hint (once per question). 0 turns it off.
 HINT_SILENCE_SECONDS = float(os.getenv("HANDY_HINT_SECONDS", "20"))
-HINT_NOTE = (
-    "SYSTEM NOTE (not from the child; never read it aloud or mention it): the child has been "
-    f"silent for {HINT_SILENCE_SECONDS:g} seconds. If your last message was a math question, gently "
-    "ask in Hebrew whether they would like a hint. Otherwise say nothing."
+_NOTE_START = "SYSTEM NOTE (not from the child; never read it aloud or mention it): "
+# Sent one after the other while the child stays silent; at most this many in a row.
+NUDGE_NOTES = (
+    _NOTE_START + f"the child has been silent for {HINT_SILENCE_SECONDS:g} seconds. If your last message "
+    "was a math question, gently ask in Hebrew whether they would like a hint. If it was not a question, "
+    "continue the lesson and ask the next math question. Do not stay silent.",
+    _NOTE_START + "the child is still silent. Ask warmly in Hebrew whether they are still there and "
+    "want to keep playing.",
 )
 # The child's words come from a separate speech-to-text that is less accurate
 # than what Gemini understands; HANDY_SHOW_CHILD_TEXT=0 hides them on the screen.
@@ -91,6 +113,12 @@ def audio_device(variable):
     if not value:
         return None
     return int(value) if value.isdigit() else value
+
+
+def audio_rms(audio):
+    """Loudness of a chunk of 16-bit mono audio."""
+    samples = array.array("h", audio)
+    return math.sqrt(sum(sample * sample for sample in samples) / len(samples)) if samples else 0
 
 
 def describe_audio_device(variable, kind):
@@ -139,9 +167,14 @@ class Helper:
         self.session = None
         self.resume_handle = None      # lets a dropped session continue the same conversation
         self.output_latency = 0.0      # seconds of audio still in the speaker after a write
+        self.last_echo_time = 0.0      # last time the muted mic heard the speakers
+        self.tutor_spoke = asyncio.Event()   # the tutor's audio started since the child last spoke
+        self.last_gesture = None       # the last gesture shown since the child last spoke
+        self.tutor_turn = 0            # counts tutor turns; gestures of one turn play in order
+        self.reply_tasks = set()
         self.hint_task = None
         self.hint_quiet_since = 0.0   # silence is measured from here
-        self.hint_offered = False     # one offer per question; reset when the child speaks
+        self.nudges = 0               # silence notes sent since the child last spoke
         self.log_file = None
         self.child_logged = True
         self.handy_logged = True
@@ -180,6 +213,8 @@ class Helper:
             realtime_input_config=types.RealtimeInputConfig(
                 automatic_activity_detection=types.AutomaticActivityDetection(
                     end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
+                    # Keep the default start-of-speech sensitivity: LOW made Gemini
+                    # miss a short "כן" right after the tutor's question.
                     silence_duration_ms=TURN_SILENCE_MS,
                 )
             ),
@@ -290,6 +325,8 @@ class Helper:
         # while we shut down.
         self._cancel_microphone_resume()
         self._cancel_hint_timer()
+        for task in tuple(self.reply_tasks):
+            task.cancel()
 
         # Cancelling the sender is safe; it only waits on the queue or the
         # websocket, never on an audio device.
@@ -348,7 +385,10 @@ class Helper:
     def _queue_microphone_audio(self, audio):
         if self.model_is_speaking.is_set():
             # This is speaker audio picked up by the microphone. Do not send it
-            # back to Gemini as though it were another user request.
+            # back to Gemini as though it were another user request, but note
+            # when it was loud: the mic reopens only once the room is quiet.
+            if audio_rms(audio) > ECHO_QUIET_RMS:
+                self.last_echo_time = self.audio_loop.time()
             return
         self._update_microphone_level(audio)
         if self.input_audio.full():
@@ -358,8 +398,7 @@ class Helper:
 
     def _update_microphone_level(self, audio):
         now = self.audio_loop.time()
-        samples = array.array("h", audio)
-        rms = math.sqrt(sum(sample * sample for sample in samples) / len(samples)) if samples else 0
+        rms = audio_rms(audio)
         if rms > SPEECH_RMS:
             self.last_loud_time = now
             self.hint_quiet_since = now
@@ -450,6 +489,7 @@ class Helper:
                     continue
                 audio = part.inline_data.data
                 self.model_is_speaking.set()
+                self.tutor_spoke.set()
                 self._cancel_hint_timer()
                 self.heard_child = False
                 self._set_screen_state("speaking")
@@ -470,16 +510,21 @@ class Helper:
         if self.turn_muted:
             return
         self.turn_text += text
+        if not self._clean_transcript(self.turn_text):
+            return   # only markup so far (e.g. "<no speech>"): not a real turn
         if not self.hebrew_only or self.turn_has_hebrew:
-            print(get_display(f"Gemini: {text}"))
-            self._show_handy_words(text)
+            text = self._spoken_part(text)
+            if text.strip():
+                print(get_display(f"Gemini: {text}"))
+                self._show_handy_words(text)
             return
         if HEBREW_LETTER.search(self.turn_text):
             # Hebrew arrived: show everything held back so far in this turn.
             self.turn_has_hebrew = True
-            print(get_display(f"Gemini: {self.turn_text}"))
-            self._show_handy_words(self.turn_text)
-        elif len(LATIN_LETTER.findall(self.turn_text)) >= OFF_LANGUAGE_LATIN_LETTERS:
+            text = self._spoken_part(self.turn_text)
+            print(get_display(f"Gemini: {text}"))
+            self._show_handy_words(text)
+        elif len(LATIN_LETTER.findall(self._clean_transcript(self.turn_text))) >= OFF_LANGUAGE_LATIN_LETTERS:
             print(f"Muted an English-only model turn: {self.turn_text.strip()!r}")
             self._log("muted", self.turn_text.strip())
             self.turn_muted = True
@@ -494,7 +539,8 @@ class Helper:
             self.last_speaker = "child"
         self.child_text += text
         self.heard_child = True
-        self.hint_offered = False      # the child answered: the next question may get a hint
+        self.nudges = 0                # the child answered: silence notes start over
+        self._start_tutor_turn()
         self._cancel_hint_timer()      # the tutor is about to reply; no hint note on top of it
         self.new_handy_line = True
         if SHOW_CHILD_TEXT:
@@ -503,7 +549,7 @@ class Helper:
     def _show_handy_words(self, text):
         if self.new_handy_line:
             self._log_pending_lines()      # the child's line is complete
-            if self.last_speaker == "tutor" and not self.hint_offered:
+            if self.last_speaker == "tutor" and self.nudges == 0:
                 print("Note: the tutor spoke again without the child speaking in between.")
                 self._log("event", "tutor spoke again without the child speaking in between")
             self.last_speaker = "tutor"
@@ -513,6 +559,23 @@ class Helper:
         self.handy_text += text
         self.new_child_line = True
         self.screen.send("handy", self._clean_transcript(self.handy_text))
+
+    @staticmethod
+    def _spoken_part(text):
+        """Drop text the model wrote but did not say (Hebrew mode only).
+
+        In a Hebrew turn the transcript sometimes carries the model's notes:
+        English lines ("`perform_hand_sequence` is called"), HTML, or the
+        caption ("1 + 1 = ?"). Lines without Hebrew that hold Latin letters,
+        brackets or "=" are dropped; tags and markdown marks are removed.
+        """
+        lines = []
+        for line in text.split("\n"):
+            line = re.sub(r"<[^<>]*>|<[^<>]*$|^[^<>]*>|[`*]", "", line) if "<" in line or ">" in line or "`" in line or "*" in line else line
+            if not HEBREW_LETTER.search(line) and re.search(r"[A-Za-z\[\]=]", line):
+                continue
+            lines.append(line)
+        return "\n".join(lines)
 
     @staticmethod
     def _clean_transcript(text):
@@ -544,6 +607,15 @@ class Helper:
     
             # The last write is still in the speaker's buffer for output_latency seconds.
             await asyncio.sleep(quiet_seconds + self.output_latency)
+            # Then wait for the room to go quiet: the speakers may still be playing.
+            started = loop.time()
+            while loop.time() - self.last_echo_time < ECHO_QUIET_SECONDS:
+                if loop.time() - started > ECHO_MAX_WAIT_SECONDS:
+                    self._log("event", "the room stayed loud after the tutor spoke; reopened the mic anyway")
+                    break
+                await asyncio.sleep(0.05)
+            if loop.time() - started > 0.2:
+                self._log("event", f"waited {loop.time() - started:.1f}s for the speakers to go quiet")
             if quiet_seconds == MISSING_TURN_END_SECONDS:
                 print("No turn_complete from Gemini; reopening the mic.")
             self.model_is_speaking.clear()
@@ -556,10 +628,16 @@ class Helper:
         except Exception as e:
             print(f"Unexpected error: {e}")
 
+    def _start_tutor_turn(self):
+        """The tutor is about to reply: it hasn't spoken or shown anything for it yet."""
+        self.tutor_spoke.clear()
+        self.last_gesture = None
+        self.tutor_turn += 1
+
     def _start_hint_timer(self):
         """Offer a hint if the child stays silent after the tutor spoke (once per question)."""
         self._cancel_hint_timer()
-        if HINT_SILENCE_SECONDS <= 0 or self.session is None or self.hint_offered:
+        if HINT_SILENCE_SECONDS <= 0 or self.session is None or self.nudges >= len(NUDGE_NOTES):
             return
         self.hint_quiet_since = asyncio.get_running_loop().time()
         self.hint_task = asyncio.create_task(self._offer_hint_after_silence(self.session))
@@ -578,12 +656,16 @@ class Helper:
                 if left <= 0:
                     break
                 await asyncio.sleep(left)   # a loud sound moves hint_quiet_since forward
-            if self.model_is_speaking.is_set() or self.hint_offered or self.heard_child:
-                return   # the tutor is talking, already offered, or the child just answered
-            self.hint_offered = True
-            print(f"The child was silent for {HINT_SILENCE_SECONDS:g}s: asking the tutor to offer a hint.")
-            self._log("event", "silence: asked the tutor to offer a hint")
-            await session.send_realtime_input(text=HINT_NOTE)
+            if (self.model_is_speaking.is_set() or self.heard_child
+                    or self.nudges >= len(NUDGE_NOTES)):
+                return   # the tutor is talking, the child just answered, or enough notes were sent
+            note = NUDGE_NOTES[self.nudges]
+            self.nudges += 1
+            self._start_tutor_turn()          # the note asks the tutor to speak again
+            what = "offer a hint or ask the next question" if self.nudges == 1 else "check the child is still there"
+            print(f"The child was silent for {HINT_SILENCE_SECONDS:g}s: asking the tutor to {what}.")
+            self._log("event", f"silence: asked the tutor to {what}")
+            await session.send_realtime_input(text=note)
         except asyncio.CancelledError:
             pass
         except Exception as error:
@@ -635,48 +717,82 @@ class Helper:
 
     async def _handle_tool_calls(self, session, function_calls):
         responses = []
-        should_stop = False
+        gesture_called = False
 
         for call in function_calls:
             try:
                 if call.name == "end_session":
                     print("LLM initiated shutdown sequence based on intent.")
                     await self._shutdown_hand()
-                    should_stop = True
-                    result = {"result": "Session ended.", "scheduling": "SILENT"}
-                    
-                elif call.name == "perform_hand_sequence":
-                    arguments = call.args if isinstance(call.args, dict) else {}
-                    steps = self._validate_steps(arguments.get("steps"))
-                    # The newest gesture wins, so the hand doesn't fall
-                    # behind the speech when the model gestures often.
+                    return True       # the session ends; no answer needed
+
+                if call.name != "perform_hand_sequence":
+                    raise ValueError(f"Unknown tool: {call.name}")
+                arguments = call.args if isinstance(call.args, dict) else {}
+                steps = self._validate_steps(arguments.get("steps"))
+                fixed = self._fix_question_steps(steps)
+                if [f for f, _ in fixed] != [f for f, _ in steps]:
+                    self._log("event", f"question gesture corrected to show its numbers: {steps}")
+                    steps = fixed
+                gesture_called = True
+                if steps == self.last_gesture:
+                    # The model sent the same gesture again in the same turn:
+                    # don't move the hand twice.
+                    self._log("event", "repeated gesture ignored")
+                    result = {"result": "Already shown."}
+                else:
+                    self.last_gesture = steps
+                    # Gestures of the same turn play one after the other (e.g.
+                    # the solution, then the next question). A new turn
+                    # cancels what is left of the old one, so the hand
+                    # doesn't fall behind the conversation.
+                    previous = None
                     for old_task in self.gesture_tasks:
-                        old_task.cancel()
-                    task = asyncio.create_task(self._perform_gesture_sequence(steps))
+                        if getattr(old_task, "tutor_turn", None) == self.tutor_turn:
+                            previous = old_task
+                        else:
+                            old_task.cancel()
+                    task = asyncio.create_task(self._perform_gesture_sequence(steps, after=previous))
+                    task.tutor_turn = self.tutor_turn
                     self.gesture_tasks.add(task)
                     task.add_done_callback(self.gesture_tasks.discard)
-                    result = {"result": "Gesture sequence started.", "scheduling": "SILENT"}
-                else:
-                    raise ValueError(f"Unknown tool: {call.name}")
+                    result = {"result": "Gesture sequence started."}
             except (TypeError, ValueError) as error:
-                result = {"error": str(error), "scheduling": "SILENT"}
+                result = {"error": str(error)}
+            responses.append(types.FunctionResponse(id=call.id, name=call.name, response=result))
 
-            responses.append(
-                types.FunctionResponse(
-                    id=call.id,
-                    name=call.name,
-                    response=result,
-                )
-            )
+        if responses:
+            # Answer in the background: it may wait a moment to see whether the
+            # tutor starts speaking (see GESTURE_REPLY_WAIT_SECONDS).
+            task = asyncio.create_task(self._send_tool_responses(session, responses, gesture_called))
+            self.reply_tasks.add(task)
+            task.add_done_callback(self.reply_tasks.discard)
+        return False
 
-        if responses and not should_stop:
-            await session.send_tool_response(function_responses=responses)
-            
-        return should_stop
-
-
-    async def _perform_gesture_sequence(self, steps):
+    async def _send_tool_responses(self, session, responses, wait_for_speech):
+        """Answer tool calls so the tutor speaks exactly once per turn. Never raises."""
         try:
+            if wait_for_speech and not self.tutor_spoke.is_set():
+                try:
+                    await asyncio.wait_for(self.tutor_spoke.wait(), GESTURE_REPLY_WAIT_SECONDS)
+                except asyncio.TimeoutError:
+                    pass
+            # Already speaking: answer silently, or the model repeats its turn.
+            # Not speaking: the model is waiting for this answer before it talks.
+            scheduling = (types.FunctionResponseScheduling.SILENT if self.tutor_spoke.is_set()
+                          else types.FunctionResponseScheduling.WHEN_IDLE)
+            for response in responses:
+                response.scheduling = scheduling
+            await session.send_tool_response(function_responses=responses)
+        except asyncio.CancelledError:
+            pass
+        except Exception as error:
+            print(f"WARNING: could not answer a tool call: {error}")
+
+    async def _perform_gesture_sequence(self, steps, after=None):
+        try:
+            if after is not None:
+                await asyncio.gather(after, return_exceptions=True)   # wait for its turn
             await self._run_gesture_steps(steps)
         except Exception as error:   # never let a hand problem end the conversation
             print(f"WARNING: gesture failed: {error}")
@@ -752,6 +868,38 @@ class Helper:
         return validated_steps
 
     @staticmethod
+    def _fix_question_steps(steps):
+        """Make every question ("3 + 3 = ?") show its two numbers, never the answer.
+
+        The steps of a question (those whose caption, given or carried over, is
+        the question, plus a step just before it captioned with the first
+        number) become: the first number, then the second number.
+        """
+        captions, caption = [], None
+        for _, step_caption in steps:
+            if step_caption is not None:
+                caption = step_caption
+            captions.append(caption)
+
+        fixed, i = [], 0
+        while i < len(steps):
+            match = QUESTION_CAPTION.match(captions[i] or "")
+            first = int(match.group(1)) if match else None
+            second = int(match.group(3)) if match else None
+            if match is None or first > 5 or second > 5:
+                fixed.append(steps[i])
+                i += 1
+                continue
+            end = i
+            while end < len(steps) and captions[end] == captions[i]:
+                end += 1
+            if fixed and fixed[-1][1] == str(first) and fixed[-1][0] == NUMBER_FINGERS[first]:
+                fixed.pop()                    # the first number was already its own step
+            fixed += [(NUMBER_FINGERS[first], str(first)), (NUMBER_FINGERS[second], captions[i])]
+            i = end
+        return fixed
+
+    @staticmethod
     def _clean_caption(caption):
         """Return the caption as short text, or None when the step has none."""
         if caption is None or isinstance(caption, bool):
@@ -767,8 +915,8 @@ class Helper:
             name="perform_hand_sequence",
             description=(
                 "Move the robotic hand through one or more positions. "
-                "Call it whenever a number is spoken, and to act out emotions. "
-                "A new call cancels a sequence that is still running."
+                "Call it whenever a number in the math is spoken; the hand is used only for numbers. "
+                "Calls made in the same turn play one after the other."
             ),
             parameters={
                 "type": "OBJECT",
